@@ -5,7 +5,7 @@ state_dict, the check_repeats walk; then prints the top functions of a cProfile 
 
     PYTHONPATH=. python tests/bench/bench_loader.py            # B=256, T=4096, extra=4, 24 shards x 2M tokens, 1% of documents skipped, ~190 MB on disk
 """
-import argparse, cProfile, io, json, os, pstats, statistics, sys, tempfile, time
+import argparse, cProfile, hashlib, io, json, os, pstats, statistics, sys, tempfile, time
 import numpy as np
 
 T_START = time.perf_counter()
@@ -18,6 +18,7 @@ ap.add_argument("--per", type=int, default=4, help="shards per group")
 ap.add_argument("--batches", type=int, default=50)
 ap.add_argument("--world", type=int, default=8)
 ap.add_argument("--skip_frac", type=float, default=0.01)
+ap.add_argument("--without-shard-hashes", action="store_true", help="measure the fallback for older manifests")
 a = ap.parse_args()
 sys.path.insert(0, os.path.expandvars("$V5_ROOT"))
 from v5.data.loader import V5Loader, shards_from_manifest
@@ -25,7 +26,8 @@ from v5.data.loader import V5Loader, shards_from_manifest
 G = {"web": 0.6, "code": 0.1, "math": 0.22, "indic:hi": 0.05, "indic:ta": 0.02, "indic:bn": 0.01}
 res = {"shape": {"B": a.B, "T": a.T, "extra": a.extra, "groups": len(G), "shards": len(G) * a.per, "tokens_per_shard": a.shard_tokens,
                  "world_for_rank_timing": a.world, "skip_frac": a.skip_frac},
-       "versions": {"python": sys.version.split()[0], "numpy": np.__version__}}
+       "versions": {"python": sys.version.split()[0], "numpy": np.__version__},
+       "pack_time_hashes": not a.without_shard_hashes}
 
 
 def timed(fn, ns):
@@ -44,8 +46,13 @@ with tempfile.TemporaryDirectory() as out:
             starts = np.concatenate([[0], np.cumsum(rng.integers(200, 3000, a.shard_tokens // 200))]).astype(np.int64)
             starts = starts[starts < a.shard_tokens]
             pp, ip = os.path.join(out, sid + ".npy"), os.path.join(out, sid + ".idx.npy")
-            np.save(pp, rng.integers(1, 200_000, a.shard_tokens, dtype=np.uint32)); np.save(ip, starts)
-            man.append({"shard_id": sid, "group": g, "split": "train", "payload": pp, "index": ip})
+            tokens = rng.integers(1, 200_000, a.shard_tokens, dtype=np.uint32)
+            np.save(pp, tokens); np.save(ip, starts)
+            entry = {"shard_id": sid, "group": g, "split": "train", "payload": pp, "index": ip}
+            if not a.without_shard_hashes:
+                entry["payload_sha256"] = hashlib.sha256(tokens).hexdigest()
+                entry["index_sha256"] = hashlib.sha256(starts).hexdigest()
+            man.append(entry)
             skip += [(sid, int(d)) for d in rng.choice(len(starts), int(len(starts) * a.skip_frac), replace=False)]
     mp = os.path.join(out, "manifest.json")
     with open(mp, "w") as f:

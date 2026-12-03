@@ -39,6 +39,13 @@ def mk(cls=V5Loader, b=B, prefetch=False):
 
 res = {"v5loader_world2": check(mk()), "v5loader_world4": check(mk(), world=4), "v5loader_world2_prefetch": check(mk(prefetch=True)),
        "per_rank_next_batch_id": check(mk(PerRankId)), "constant_next_batch_id": check(mk(ConstId))}
+normal = mk()
+def swapped(rank, world):
+    return normal(world - 1 - rank, world)
+
+
+res["swapped_ranks"] = check(swapped, ordered_rank_slices=True)
+res["unordered_rank_layout"] = check(swapped)
 try:
     res["rows_63_world1_reshard_to_2"] = check(mk(b=63), world=1)
 except Exception as e:
@@ -46,7 +53,9 @@ except Exception as e:
 print(json.dumps(res, indent=1))
 ok = (res["v5loader_world2"] == [] and res["v5loader_world4"] == [] and res["v5loader_world2_prefetch"] == []
       and any("GLOBAL" in p for p in res["per_rank_next_batch_id"]) and any("does not change" in p for p in res["constant_next_batch_id"])
-      and res["rows_63_world1_reshard_to_2"] == [])
+      and res["rows_63_world1_reshard_to_2"] == []
+      and any("next global batch differs" in p for p in res["swapped_ranks"])
+      and res["unordered_rank_layout"] == [])
 print("LOADER_CONTRACT_GATES_PASS" if ok else "LOADER_CONTRACT_GATES_FAIL")
 def test_gate():
     assert ok, "LOADER_CONTRACT_GATES_FAIL"
