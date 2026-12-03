@@ -9,6 +9,8 @@ One laptop, CPU, Python 3.12.10, numpy 2.4.3. Cold start: each run writes its sh
 | `bench_after_without_shard_hashes.log` | the same with `--without-shard-hashes`, as current manifests are |
 | `tests.txt` | pytest on `tests/gates/` and the marker of each of the 6 gates |
 
+The bench logs come from 4d20be1. The commit after it changes only docstrings and a test, so the `loader.py` line numbers in the profile are 4 lower than in the current file.
+
 Command: `PYTHONPATH=. python3 tests/bench/bench_loader.py`, plus `--without-shard-hashes` for the third log. Shape: B=256, T=4096, extra=4, 6 groups, 24 memmap shards of 2M uint32 tokens each, 1% of documents skipped.
 
 | Stage | main | this branch | this branch, no shard hashes |

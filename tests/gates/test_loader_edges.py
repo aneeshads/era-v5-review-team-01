@@ -7,6 +7,7 @@
  T3  share over time: |rows issued - n*B*w/W| <= 1 row per group and for the Indic bucket over 20000 batches; 5 or 6 Indic rows per batch (8% of 64);
  T6  empty input, length one, the largest token id through shards_from_manifest, a second process (other PYTHONHASHSEED);
  S1  next_batch_id names the GLOBAL batch without payload reads when pack-time hashes are present;
+ V1  a checkpoint from before manifest_version (main, f187cf5) loads and continues with the same batches, with and without skipped documents; one of other data is refused;
  S2  the row builder equals the per-position reference (one searchsorted per token), with and without skipped documents."""
 import os, sys, json, math, hashlib, subprocess, tempfile, numpy as np
 sys.path.insert(0, os.path.expandvars("$V5_ROOT"))
@@ -216,6 +217,30 @@ res["s1_next_batch_id"] = {
 }
 
 
+# V1: a checkpoint from before "manifest_version" (main, f187cf5), whose "manifest" is the sha256 of the shard list and settings, as main computed it
+def v1_manifest(ld):
+    return hashlib.sha256(json.dumps([[s.id, s.group, int(len(s.tokens)), int(len(s.doc_starts))] for g in ld.groups for s in ld.shards[g]]
+                                     + [sorted(ld.w.items()), ld.skip, ld.B, ld.T, ld.extra]).encode()).hexdigest()
+
+def v1_resumes(skip_docs):
+    a = V(skip=skip_docs); [a.next() for _ in range(7)]
+    st = {k: v for k, v in a.state_dict().items() if k != "manifest_version"}; st["manifest"] = v1_manifest(a); st = json.loads(json.dumps(st))
+    b = V(skip=skip_docs)
+    try:
+        b.load_state_dict(st)
+    except ValueError:
+        return False, st
+    return b.next_batch_id() == a.next_batch_id() and [b.next().hash for _ in range(5)] == [a.next().hash for _ in range(5)], st
+
+v1_plain, v1_state = v1_resumes(None)
+v1_skip, _ = v1_resumes([(s.id, 1) for s in SH])
+res["v1_checkpoint"] = {
+    "loads_and_continues": v1_plain,
+    "loads_and_continues_with_skipped_docs": v1_skip,
+    "other_data_rejected": rejects(lambda: V(shards=mk_shards(per=2)).load_state_dict(v1_state), "refusing to resume on different data"),
+}
+
+
 # S2: row builder vs the per-position reference (the code before this review)
 def ref_row(ld, shard, row):
     a = row * ld.T
@@ -249,7 +274,7 @@ ok = (bad_b == 0 and bad_s == 0 and not errs
       and max(res["t3_share_over_time"]["worst_drift_rows"].values()) <= 1.0 and res["t3_share_over_time"]["worst_indic_drift_rows"] <= 1.0
       and res["t3_share_over_time"]["indic_rows_per_batch"] == [5, 6]
       and all(v is True for v in res["t6_length_one"].values() if isinstance(v, bool)) and res["t6_largest_token_id"] == {"max": 2**32 - 1, "dtype": "int64"}
-      and all(other.values()) and all(res["s1_next_batch_id"].values()) and rows > 0 and mism == 0)
+      and all(other.values()) and all(res["s1_next_batch_id"].values()) and all(res["v1_checkpoint"].values()) and rows > 0 and mism == 0)
 print("LOADER_EDGES_GATES_PASS" if ok else "LOADER_EDGES_GATES_FAIL")
 def test_gate():
     assert ok, "LOADER_EDGES_GATES_FAIL"

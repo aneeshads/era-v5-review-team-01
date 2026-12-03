@@ -8,6 +8,8 @@ Real corpus-v1 manifests (JSON + .idx.npy, hashes) are read by `shards_from_mani
 DESIGN (all integer arithmetic, no RNG state):
  1. SHARE. weights {group: share} are fixed-point integers over W = 10_000. Per batch of B rows, group g gets base_g = floor(B w_g / W) rows plus an "extra" row from a repeating schedule
     (period <= W) built by largest-deficit rounding, so every group is within 1 row of B w_g / W in EVERY batch (not on average) and the totals are exact.
+    Groups that share the prefix before ':' form one bucket (indic:hi, indic:ta and indic:bn form "indic"). Buckets are apportioned first, then each bucket's rows among its
+    groups, both with the same rounding, so a bucket is also within 1 row of its share in every GLOBAL batch: 8% Indic of B=64 is 5 or 6 rows (per global batch, not per rank).
  2. STREAMS. Group g reads its rows through S_g = ceil(B w_g / W) independent streams; stream s owns the region starting at s * (rows_g // S_g) of every epoch's row sequence and
     advances one row each time it is used (the rows_g mod S_g tail rows of an epoch are not served). The base_g streams run every batch, the extra stream only when the group
     gets its extra row. A stream's consecutive uses are consecutive chunks of the same text (stride = T tokens, row length T + extra for the MTP targets, overlapping by `extra`).
@@ -17,9 +19,11 @@ DESIGN (all integer arithmetic, no RNG state):
     floor((len - extra) / T) rows. Row t of group g = (epoch, shard, row-in-shard) by cumulative counts; rows never cross a shard (a document may continue into the next row, as Team 5's plan).
  4. DOCUMENTS. doc_ids [B, T+extra]: 0.. within the row, new id at every document start (the model resets delta state and masks attention across ids). Documents in `skip` ((shard_id, doc_no)) are
     masked out (attention_mask False, token 0), never shown.
- 5. RESUME. state_dict() saves the global batch position, a fingerprint of the shard contents and loader settings, and the share state. Shard inputs must stay immutable
-    while a loader is in use. A legacy checkpoint can be matched using its shard metadata. Each supported world size divides the same global batch into contiguous rank slices.
-    The first batch delivered after a skip resets stream memory. Batch IDs hash the shard metadata and global row descriptors, including the reset slots.
+ 5. RESUME. state_dict() = {"batch" (the global batch position), "manifest" (a fingerprint of the shard contents and loader settings), "manifest_version" (3), "seed",
+    "skip" (the add_skip ledger), "skip_docs", "share" (share-schedule snapshot for an O(1) resume)}. Shard inputs must stay immutable while a loader is in use.
+    load_state_dict also accepts versions 1 (no "manifest_version": the shard list and settings, as main wrote it) and 2, and raises ValueError when the seed or manifest differs.
+    Each supported world size divides the same global batch into contiguous rank slices. The first batch delivered after a skip resets stream memory.
+    Batch IDs hash the shard metadata and global row descriptors, including the reset slots.
  6. REPEAT CAP. check_repeats(total_batches) computes, per group, the epochs reached by the group's FASTEST stream (stream_epochs; the mean, rows issued / rows, is epochs());
     raises before step 0 when any group would show a row more than `max_epochs` times.
 """
@@ -500,6 +504,8 @@ class V5Loader:
         return b
 
     def next_batch_id(self) -> dict:
+        """The GLOBAL batch that next() delivers next, without consuming it: {"position": n, "sha256": hash of its descriptors and memory slots}.
+        It reads no token and no rank slice, so it is the same on every rank and at every world size; after add_skip it names the reset batch."""
         position = int(self.n)
         return {
             "position": position,
