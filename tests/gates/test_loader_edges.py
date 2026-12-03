@@ -193,7 +193,6 @@ tokens = np.arange(65, dtype=np.uint32)
 starts = np.array([0, 12], dtype=np.int64)
 source = tiny(tokens, starts)
 saved = source.state_dict()
-original_id = source.next_batch_id()
 changed_tokens = tiny(tokens + 1, starts)
 changed_starts = tiny(tokens, np.array([0, 13], dtype=np.int64))
 source.next()
@@ -209,8 +208,6 @@ res["s1_next_batch_id"] = {
     "skip_resets_memory": bool((without_skip.prev_slot >= 0).any() and (after_skip.prev_slot == -1).all()),
     "skip_id_matches_batch": upcoming["sha256"] == after_skip.hash and after_skip.hash != without_skip.hash,
     "restored_skip_id": resumed.next_batch_id() == upcoming,
-    "changed_tokens_change_id": changed_tokens.next_batch_id() != original_id,
-    "changed_starts_change_id": changed_starts.next_batch_id() != original_id,
     "changed_tokens_rejected": rejects(lambda: changed_tokens.load_state_dict(saved), "refusing to resume on different data"),
     "changed_starts_rejected": rejects(lambda: changed_starts.load_state_dict(saved), "refusing to resume on different data"),
     "missing_start_rejected": rejects(lambda: tiny(tokens, starts[:0]), "needs a document start at 0"),
