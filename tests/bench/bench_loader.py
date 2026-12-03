@@ -1,11 +1,12 @@
 """Speed profile of v5/data/loader.py at one-machine scale, CPU, cold start (Team 1 review).
 Writes synthetic uint32 .npy shards + int64 doc-start indexes to a temporary folder (removed at the end), reads them through shards_from_manifest
 (memmap) and times: construction, first batch, get_batch per batch (world 1 and one rank of --world), next_batch_id with and without prefetch,
-state_dict, the check_repeats walk; then prints the top functions of a cProfile of get_batch.
+state_dict, shards_from_manifest(verify=True) when the manifest has digests, the check_repeats walk; then prints the top functions of a
+cProfile of get_batch.
 
     PYTHONPATH=. python tests/bench/bench_loader.py            # B=256, T=4096, extra=4, 24 shards x 2M tokens, 1% of documents skipped, ~190 MB on disk
 """
-import argparse, cProfile, hashlib, io, json, os, pstats, statistics, sys, tempfile, time
+import argparse, cProfile, hashlib, io, json, os, pstats, statistics, sys, tempfile, time, warnings
 import numpy as np
 
 T_START = time.perf_counter()
@@ -59,7 +60,10 @@ with tempfile.TemporaryDirectory() as out:
         json.dump(man, f)
     res["setup_write_shards_s"] = round(time.perf_counter() - t0, 2)
 
-    t0 = time.perf_counter(); ld = V5Loader(shards_from_manifest(mp), G, a.B, a.T, a.extra, seed=1, skip=skip); res["construct_s"] = round(time.perf_counter() - t0, 3)
+    with warnings.catch_warnings(record=True) as caught:  # recorded in the result, so the log carries the message without file paths
+        warnings.simplefilter("always")
+        t0 = time.perf_counter(); ld = V5Loader(shards_from_manifest(mp), G, a.B, a.T, a.extra, seed=1, skip=skip); res["construct_s"] = round(time.perf_counter() - t0, 3)
+    res["manifest_warnings"] = [str(c.message) for c in caught]
     t0 = time.perf_counter(); b = ld.get_batch(0); res["first_batch_s"] = round(time.perf_counter() - t0, 3)
     res["batch_dtypes"] = {"tokens": str(b.tokens.dtype), "doc_ids": str(b.doc_ids.dtype), "mask": str(b.mask.dtype), "prev_slot": str(b.prev_slot.dtype)}
     ns = range(1, 1 + a.batches)
@@ -80,12 +84,16 @@ with tempfile.TemporaryDirectory() as out:
         t0 = time.perf_counter(); ld.next_batch_id(); ts.append(time.perf_counter() - t0); ld.next()
     res["next_batch_id_sync"] = {"mean_ms": round(1e3 * statistics.mean(ts), 2), "max_ms": round(1e3 * max(ts), 2)}
     t0 = time.perf_counter(); st = ld.state_dict(); res["state_dict_ms"] = round(1e3 * (time.perf_counter() - t0), 1)
-    ld2 = V5Loader(shards_from_manifest(mp), G, a.B, a.T, a.extra, seed=1, skip=skip, rank=0, world=a.world)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ld2 = V5Loader(shards_from_manifest(mp), G, a.B, a.T, a.extra, seed=1, skip=skip, rank=0, world=a.world)
     ld2.load_state_dict(json.loads(json.dumps(st))); ld2.start_prefetch(depth=2); ld2.next(); time.sleep(1.0); ts = []
     for _ in range(10):                                    # 0.2 s between batches stands in for a training step
         t0 = time.perf_counter(); ld2.next_batch_id(); ts.append(time.perf_counter() - t0); ld2.next(); time.sleep(0.2)
     ld2.stop_prefetch()
     res[f"next_batch_id_rank0_of_{a.world}_with_prefetch"] = {"mean_ms": round(1e3 * statistics.mean(ts), 2), "max_ms": round(1e3 * max(ts), 2)}
+    if not a.without_shard_hashes:                         # the offline check: hash every payload and index once and compare with the manifest
+        t0 = time.perf_counter(); shards_from_manifest(mp, verify=True); res["verify_shards_s"] = round(time.perf_counter() - t0, 3)
     t0 = time.perf_counter()
     try:
         ld.check_repeats(100_000)                          # this small corpus cannot feed 100k batches, so it raises; the walk is what is timed

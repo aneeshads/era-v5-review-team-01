@@ -36,6 +36,7 @@ import os
 import time
 import queue
 import threading
+import warnings
 from bisect import bisect_right
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -76,15 +77,26 @@ def is_doc_start(doc_starts: np.ndarray, x: int) -> bool:
     return i < len(doc_starts) and int(doc_starts[i]) == x
 
 
-def shards_from_manifest(path: str) -> List[Shard]:
+def _feed_array(digest, values):
+    """Feed the C-order bytes of a 1-D array to `digest`, 1M elements at a time: the bytes payload_sha256 and index_sha256 cover."""
+    for start in range(0, len(values), 1 << 20):
+        chunk = values[start:start + (1 << 20)]
+        digest.update(memoryview(chunk).cast("B") if chunk.flags.c_contiguous else chunk.tobytes())
+    return digest
+
+
+def shards_from_manifest(path: str, verify: bool = False) -> List[Shard]:
     """Load .npy shards with optional pack-time payload_sha256 and index_sha256.
 
-    The optional digests cover the C-order array bytes without the .npy headers.
-    Supply them from a trusted manifest for immutable packs.
+    The optional digests cover the C-order array bytes without the .npy headers. They are trusted: the loader's fingerprint
+    (state_dict "manifest") uses them as given, so a stale manifest hides a replaced shard. verify=True hashes every payload and
+    index once (offline, at disk speed) and raises ValueError when a digest is missing or does not match the data.
+    Without digests, the first state_dict() or load_state_dict() hashes every shard on every rank. Read loader.manifest before
+    step 0 so that scan does not stall the first checkpoint. A warning says how many shards have no digests.
     """
     with open(path) as file:
         entries = json.load(file)
-    return [
+    shards = [
         Shard(
             m["shard_id"], m["group"], np.load(m["payload"], mmap_mode="r"),
             np.load(m["index"]), m.get("split", "train"),
@@ -92,6 +104,23 @@ def shards_from_manifest(path: str) -> List[Shard]:
         )
         for m in entries
     ]
+    name = os.path.basename(path)
+    if verify:
+        bad = []
+        for s in shards:
+            for field, values, want in (("payload_sha256", s.tokens, s.payload_sha256), ("index_sha256", s.doc_starts, s.index_sha256)):
+                if want is None:
+                    bad.append(f"{s.id}: no {field}")
+                elif _feed_array(hashlib.sha256(), np.asarray(values)).hexdigest() != want.lower():
+                    bad.append(f"{s.id}: {field} does not match the data")
+        if bad:
+            raise ValueError(f"{name}: {len(bad)} shard digest problem(s): " + "; ".join(bad[:5]) + (" ..." if len(bad) > 5 else ""))
+    else:
+        missing = sum(1 for s in shards if s.payload_sha256 is None or s.index_sha256 is None)
+        if missing:
+            warnings.warn(f"{missing} of {len(shards)} shards in {name} have no payload_sha256/index_sha256: the first state_dict() or "
+                          "load_state_dict() hashes them all; read loader.manifest before step 0", stacklevel=2)
+    return shards
 
 
 class _Row:
@@ -518,7 +547,8 @@ class V5Loader:
 
     @property
     def manifest(self) -> str:
-        """Resolve a fingerprint once per loader."""
+        """Resolve a fingerprint once per loader. Without pack-time digests this hashes every shard: read it before step 0, so the first
+        checkpoint does not stall."""
         if self._content_manifest is None:
             self._content_manifest = self._fingerprint()
         return self._content_manifest
@@ -535,10 +565,7 @@ class V5Loader:
                 if version == 3 and checksum is not None:
                     digest.update(bytes.fromhex(checksum))
                     continue
-                target = digest if version == 2 else hashlib.sha256()
-                for start in range(0, len(values), 1 << 20):
-                    chunk = values[start:start + (1 << 20)]
-                    target.update(memoryview(chunk).cast("B") if chunk.flags.c_contiguous else chunk.tobytes())
+                target = _feed_array(digest if version == 2 else hashlib.sha256(), values)
                 if version == 3:
                     digest.update(target.digest())
         return digest.hexdigest()

@@ -8,8 +8,9 @@
  T6  empty input, length one, the largest token id through shards_from_manifest, a second process (other PYTHONHASHSEED);
  S1  next_batch_id names the GLOBAL batch without payload reads when pack-time hashes are present;
  V1  a checkpoint from before manifest_version (main, f187cf5) loads and continues with the same batches, with and without skipped documents; one of other data is refused;
+ M1  shards_from_manifest(verify=True) passes matching digests and refuses a stale or missing one; without verify a stale digest loads (trusted); no digests warn once;
  S2  the row builder equals the per-position reference (one searchsorted per token), with and without skipped documents."""
-import os, sys, json, math, hashlib, subprocess, tempfile, numpy as np
+import os, sys, json, math, hashlib, subprocess, tempfile, warnings, numpy as np
 sys.path.insert(0, os.path.expandvars("$V5_ROOT"))
 from v5.data.loader import V5Loader, Shard, W, shards_from_manifest
 
@@ -142,7 +143,9 @@ with tempfile.TemporaryDirectory() as d:
     np.save(os.path.join(d, "p.npy"), big.astype(np.uint32)); np.save(os.path.join(d, "i.npy"), np.array([0, 40], np.int64))
     with open(os.path.join(d, "m.json"), "w") as f:
         json.dump([{"shard_id": "m0", "group": "web", "payload": os.path.join(d, "p.npy"), "index": os.path.join(d, "i.npy")}], f)
-    bm = V5Loader(shards_from_manifest(os.path.join(d, "m.json")), {"web": 1.0}, 2, 16, 2).get_batch(0)
+    with warnings.catch_warnings():                       # this manifest has no digests on purpose; M1 checks the warning
+        warnings.simplefilter("ignore")
+        bm = V5Loader(shards_from_manifest(os.path.join(d, "m.json")), {"web": 1.0}, 2, 16, 2).get_batch(0)
     res["t6_largest_token_id"] = {"max": int(bm.tokens.max()), "dtype": str(bm.tokens.dtype)}
 here = hashes(); other = {}
 for hs in ("1", "2"):
@@ -241,6 +244,37 @@ res["v1_checkpoint"] = {
 }
 
 
+# M1: shards_from_manifest(verify=True) checks the pack-time digests against the data; without digests it warns once
+with tempfile.TemporaryDirectory() as d:
+    tok = (np.arange(500) % 97 + 1).astype(np.uint32); di = np.array([0, 100, 250], np.int64)
+    np.save(os.path.join(d, "p.npy"), tok); np.save(os.path.join(d, "i.npy"), di)
+    np.save(os.path.join(d, "p_new.npy"), tok[::-1].copy())             # a same-size replacement of the payload
+    good = {"shard_id": "v0", "group": "web", "payload": os.path.join(d, "p.npy"), "index": os.path.join(d, "i.npy"),
+            "payload_sha256": hashlib.sha256(tok).hexdigest(), "index_sha256": hashlib.sha256(di).hexdigest()}
+    stale = dict(good, payload=os.path.join(d, "p_new.npy"))              # the manifest still carries the old payload's digest
+
+    def load(entry, **kw):
+        with open(os.path.join(d, "m.json"), "w") as f:
+            json.dump([entry], f)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = shards_from_manifest(os.path.join(d, "m.json"), **kw)
+        return out, [str(c.message) for c in caught]
+
+    verified, warned_good = load(good, verify=True)
+    plain, warned_plain = load({k: v for k, v in good.items() if not k.endswith("_sha256")})
+    stale_default, _ = load(stale)
+    res["m1_verify"] = {
+        "matching_digests_pass": len(verified) == 1 and warned_good == [],
+        "digests_give_the_computed_fingerprint": V5Loader(verified, {"web": 1.0}, 1, 8).manifest == V5Loader(plain, {"web": 1.0}, 1, 8).manifest,
+        "stale_digest_refused": rejects(lambda: load(stale, verify=True), "payload_sha256 does not match the data"),
+        "stale_digest_loads_without_verify": len(stale_default) == 1,
+        "missing_digest_refused": rejects(lambda: load({k: v for k, v in good.items() if k != "index_sha256"}, verify=True), "no index_sha256"),
+        "no_digests_warn_once": len(warned_plain) == 1 and "1 of 1 shards in m.json have no payload_sha256/index_sha256" in warned_plain[0],
+    }
+    del verified, plain, stale_default
+
+
 # S2: row builder vs the per-position reference (the code before this review)
 def ref_row(ld, shard, row):
     a = row * ld.T
@@ -274,7 +308,7 @@ ok = (bad_b == 0 and bad_s == 0 and not errs
       and max(res["t3_share_over_time"]["worst_drift_rows"].values()) <= 1.0 and res["t3_share_over_time"]["worst_indic_drift_rows"] <= 1.0
       and res["t3_share_over_time"]["indic_rows_per_batch"] == [5, 6]
       and all(v is True for v in res["t6_length_one"].values() if isinstance(v, bool)) and res["t6_largest_token_id"] == {"max": 2**32 - 1, "dtype": "int64"}
-      and all(other.values()) and all(res["s1_next_batch_id"].values()) and all(res["v1_checkpoint"].values()) and rows > 0 and mism == 0)
+      and all(other.values()) and all(res["s1_next_batch_id"].values()) and all(res["v1_checkpoint"].values()) and all(res["m1_verify"].values()) and rows > 0 and mism == 0)
 print("LOADER_EDGES_GATES_PASS" if ok else "LOADER_EDGES_GATES_FAIL")
 def test_gate():
     assert ok, "LOADER_EDGES_GATES_FAIL"
