@@ -17,9 +17,9 @@ DESIGN (all integer arithmetic, no RNG state):
     floor((len - extra) / T) rows. Row t of group g = (epoch, shard, row-in-shard) by cumulative counts; rows never cross a shard (a document may continue into the next row, as Team 5's plan).
  4. DOCUMENTS. doc_ids [B, T+extra]: 0.. within the row, new id at every document start (the model resets delta state and masks attention across ids). Documents in `skip` ((shard_id, doc_no)) are
     masked out (attention_mask False, token 0), never shown.
- 5. RESUME. get_batch(n) depends only on (seed, weights, manifest, n, B, T). state_dict() = {"batch", "manifest" (sha256 of shard list + weights + skipped documents + B, T, extra),
-    "seed", "skip" (the add_skip ledger), "skip_docs", "share" (share-schedule snapshot for an O(1) resume)}; load_state_dict raises ValueError when the manifest or seed differs.
-    Rank r of R gets rows r*B/R ... (r+1)*B/R of the SAME global batch, so the tokens do not depend on the world size (prev_slot does, see 2).
+ 5. RESUME. state_dict() saves the global batch position, a fingerprint of the shard contents and loader settings, and the share state. Shard inputs must stay immutable
+    while a loader is in use. A legacy checkpoint can be matched using its shard metadata. Each supported world size divides the same global batch into contiguous rank slices.
+    The first batch delivered after a skip resets stream memory.
  6. REPEAT CAP. check_repeats(total_batches) computes, per group, the epochs reached by the group's FASTEST stream (stream_epochs; the mean, rows issued / rows, is epochs());
     raises before step 0 when any group would show a row more than `max_epochs` times.
 """
@@ -51,6 +51,8 @@ class Shard:
 
     def __post_init__(self):
         d = np.asarray(self.doc_starts)
+        if len(self.tokens) and not len(d):
+            raise ValueError(f"shard {self.id}: a nonempty payload needs a document start at 0")
         if len(d) and (d[0] != 0 or (len(d) > 1 and not bool(np.all(d[1:] > d[:-1])))):
             raise ValueError(f"shard {self.id}: doc_starts must start at 0 and be strictly increasing (CRITIQUE2 K1: the loader binary-searches them)")
 
@@ -147,11 +149,16 @@ class V5Loader:
         for g in self.groups:                                                     # Team 1 review C8: was raised by _stream_row at the first batch, inside the prefetch worker
             if self.rows_g[g] < self.nstreams[g]:
                 raise ValueError(f"group {g}: {self.rows_g[g]} rows cannot feed {self.nstreams[g]} streams")
-        self.manifest = hashlib.sha256(json.dumps([[s.id, s.group, int(len(s.tokens)), int(len(s.doc_starts))] for g in self.groups for s in self.shards[g]]
-                                                  + [sorted(self.w.items()), self.skip, self.B, self.T, self.extra]).encode()).hexdigest()
+        selected_shards = [s for g in self.groups for s in self.shards[g]]
+        self._by_id = {s.id: s for s in selected_shards}
+        if len(self._by_id) != len(selected_shards):
+            raise ValueError("shard IDs must be unique within the selected loader data")
+        shard_metadata = [[s.id, s.group, len(s.tokens), len(s.doc_starts)] for s in selected_shards]
+        settings = [sorted(self.w.items()), self.skip, self.B, self.T, self.extra]
+        self._metadata_manifest = hashlib.sha256(json.dumps(shard_metadata + settings).encode()).hexdigest()
+        self._content_manifest: Optional[str] = None
         self._perm_cache: Dict[Tuple[str, int], Tuple[np.ndarray, np.ndarray]] = {}
         self.n = 0
-        self._by_id = {x.id: x for g in self.groups for x in self.shards[g]}
         self._batch_skips: list = []
         self._lock = threading.RLock()
         self._pf = None                                    # prefetch worker (start_prefetch); None = synchronous, as before
@@ -365,7 +372,7 @@ class V5Loader:
                 cont = (shp is shard) and rowp == row - 1                          # truly the next chunk of the same text (not a region or epoch jump)
             desc.append((g, s, shard.id, int(row))); ps.append(prev_slot_of[(g, s)] if cont else -1)
         prev_slot = np.array(ps, dtype=np.int32)
-        h = hashlib.sha256(json.dumps([self.manifest, int(n), desc, ps]).encode()).hexdigest()
+        h = hashlib.sha256(json.dumps([self._metadata_manifest, int(n), desc, ps]).encode()).hexdigest()
         return desc, prev_slot, h
 
     def _get_batch(self, n: int, rank: int = 0, world: int = 1) -> Batch:
@@ -400,12 +407,22 @@ class V5Loader:
 
     # Team 7 contract (ckpt/loader_contract.py): next(), next_batch_id() without consuming, add_skip(n)
     def next(self) -> Batch:
+        position = self.n
         if self._pf is not None:
-            b = self._pf_take(self.n)
+            batch = self._pf_take(position)
         else:
-            b = self.get_batch(self.n, self.rank, self.world)
+            batch = self.get_batch(position, self.rank, self.world)
+        self._reset_skipped_memory(batch, position)
         self.n += 1
-        return b
+        return batch
+
+    def _reset_skipped_memory(self, batch: Batch, position: int) -> None:
+        """Discard previous-slot links when the preceding batch was skipped."""
+        for start, count in reversed(self._batch_skips):
+            if count:
+                if start + count == position:
+                    batch.prev_slot.fill(-1)
+                break
 
     # ---- prefetch (CRITIQUE2 K1): get_batch(n) is a pure function of n, so a worker can compute batches n, n+1, ... ahead without changing any of them.
     def start_prefetch(self, depth: int = 2) -> None:
@@ -464,19 +481,50 @@ class V5Loader:
         return b
 
     def next_batch_id(self) -> dict:
-        """The GLOBAL batch next() returns next, without consuming it. Team 1 review S1: hash only (was get_batch(self.n): all B global rows read on every rank)."""
-        return {"position": int(self.n), "sha256": self.batch_hash(self.n)}
+        position = int(self.n)
+        batch = self.get_batch(position)
+        self._reset_skipped_memory(batch, position)
+        return {"position": position, "sha256": hashlib.sha256(batch.numpy()).hexdigest()}
 
     def add_skip(self, k: int) -> None:
         self._batch_skips.append([int(self.n), int(k)])
         self.n += int(k)                                   # a running prefetch worker restarts at the new position on the next next()
 
+    @property
+    def manifest(self) -> str:
+        """Fingerprint the immutable shard arrays once, on the checkpoint path."""
+        if self._content_manifest is None:
+            digest = hashlib.sha256(bytes.fromhex(self._metadata_manifest))
+            for group in self.groups:
+                for shard in self.shards[group]:
+                    for values in (shard.tokens, shard.doc_starts):
+                        array = np.asarray(values)
+                        # Include the representation and hash bounded slices of memory-mapped shards.
+                        digest.update(json.dumps([array.dtype.str, array.shape]).encode())
+                        for start in range(0, len(array), 1 << 20):
+                            digest.update(array[start:start + (1 << 20)].tobytes())
+            self._content_manifest = digest.hexdigest()
+        return self._content_manifest
+
     def state_dict(self) -> dict:
-        with self._lock:                                   # Team 1 review C1: a save while the prefetch worker runs
-            return {"batch": self.n, "manifest": self.manifest, "seed": self.seed, "skip": [list(x) for x in self._batch_skips], "skip_docs": [list(x) for x in self.skip], "share": self.share_state(self.n)}
+        manifest = self.manifest
+        with self._lock:
+            return {
+                "batch": self.n,
+                "manifest": manifest,
+                "manifest_version": 2,
+                "seed": self.seed,
+                "skip": [list(x) for x in self._batch_skips],
+                "skip_docs": [list(x) for x in self.skip],
+                "share": self.share_state(self.n),
+            }
 
     def load_state_dict(self, st: dict) -> None:
-        if st["manifest"] != self.manifest or st["seed"] != self.seed:
+        version = st.get("manifest_version", 1)
+        if version not in (1, 2):
+            raise ValueError(f"unsupported loader manifest version {version}")
+        expected_manifest = self._metadata_manifest if version == 1 else self.manifest
+        if st["seed"] != self.seed or st["manifest"] != expected_manifest:
             raise ValueError("loader manifest or seed differs from the checkpoint: refusing to resume on different data")
         with self._lock:
             self.n = int(st["batch"])

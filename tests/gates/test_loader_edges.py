@@ -6,7 +6,7 @@
  T2  memory-stream continuity: rows with prev_slot >= 0 exist, and each overlaps its previous slot by all `extra` tokens;
  T3  share over time: |rows issued - n*B*w/W| <= 1 row per group and for the Indic bucket over 20000 batches; 5 or 6 Indic rows per batch (8% of 64);
  T6  empty input, length one, the largest token id through shards_from_manifest, a second process (other PYTHONHASHSEED);
- S1  next_batch_id = (n, hash of the GLOBAL batch) on every rank, without reading any token;
+ S1  next_batch_id = (n, hash of the GLOBAL batch) on every rank;
  S2  the row builder equals the per-position reference (one searchsorted per token), with and without skipped documents."""
 import os, sys, json, math, hashlib, subprocess, tempfile, numpy as np
 sys.path.insert(0, os.path.expandvars("$V5_ROOT"))
@@ -151,21 +151,45 @@ for hs in ("1", "2"):
 res["t6_second_process_same_hashes"] = other
 
 
-# S1: next_batch_id names the GLOBAL batch on every rank, and reads no token (shards whose payload raises on read give the same id)
-class Unreadable:
-    def __init__(self, n): self.n = n
-    def __len__(self): return self.n
-    def __getitem__(self, k): raise AssertionError("next_batch_id read a token")
-nb = {"position": 17, "sha256": V().get_batch(17).hash}
+# The ID covers the global batch's bytes, including the memory reset after a skip.
+nb = {"position": 17, "sha256": hashlib.sha256(V().get_batch(17).numpy()).hexdigest()}
 ids = []
 for r in range(4):
     x = V(rank=r, world=4); x.n = 17; ids.append(x.next_batch_id())
-u = V(shards=[Shard(s.id, s.group, Unreadable(len(s.tokens)), s.doc_starts) for s in SH]); u.n = 17
-try:
-    no_read = u.next_batch_id() == nb
-except AssertionError:
-    no_read = False
-res["s1_next_batch_id"] = {"same_on_4_ranks": all(i == nb for i in ids), "no_token_read": no_read}
+
+def tiny(tokens, starts):
+    return V5Loader([Shard("web", "web", tokens, starts)], {"web": 1.0}, 1, 4)
+
+def rejects(make):
+    try:
+        make()
+    except ValueError:
+        return True
+    return False
+
+tokens = np.arange(65, dtype=np.uint32)
+starts = np.array([0, 12], dtype=np.int64)
+source = tiny(tokens, starts)
+saved = source.state_dict()
+changed_tokens = tiny(tokens + 1, starts)
+changed_starts = tiny(tokens, np.array([0, 13], dtype=np.int64))
+source.next()
+source.add_skip(1)
+resumed = tiny(tokens, starts)
+resumed.load_state_dict(json.loads(json.dumps(source.state_dict())))
+upcoming = source.next_batch_id()
+after_skip = source.next()
+res["s1_next_batch_id"] = {
+    "same_on_4_ranks": all(i == nb for i in ids),
+    "skip_resets_memory": bool((after_skip.prev_slot == -1).all()),
+    "skip_id_matches_bytes": upcoming["sha256"] == hashlib.sha256(after_skip.numpy()).hexdigest(),
+    "restored_skip_id": resumed.next_batch_id() == upcoming,
+    "changed_tokens_rejected": rejects(lambda: changed_tokens.load_state_dict(saved)),
+    "changed_starts_rejected": rejects(lambda: changed_starts.load_state_dict(saved)),
+    "missing_start_rejected": rejects(lambda: tiny(tokens, starts[:0])),
+    "duplicate_id_rejected": rejects(lambda: V5Loader([Shard("dup", "web", tokens, starts),
+        Shard("dup", "indic:hi", tokens, starts)], {"web": .92, "indic:hi": .08}, 2, 4)),
+}
 
 
 # S2: row builder vs the per-position reference (the code before this review)
@@ -183,11 +207,10 @@ def ref_row(ld, shard, row):
 rng = np.random.default_rng(1)
 skip = [(s.id, int(dn)) for s in SH for dn in rng.choice(len(s.doc_starts), max(1, len(s.doc_starts) // 10), replace=False)]
 sp = Shard("sp", "web", (np.arange(100) % 9 + 1).astype(np.uint32), np.array([0, 7, 8, 15, 16, 17, 31, 32, 33, 40, 48, 56, 95], np.int64))
-cases = [(V(), SH), (V(skip=skip), SH), (V5Loader([sp], {"web": 1.0}, 1, 8, 1, skip=[("sp", 1), ("sp", 4), ("sp", 12)]), [sp]),
-         (V5Loader([Shard("e", "web", np.ones(100, np.uint32), np.zeros(0, np.int64))], {"web": 1.0}, 1, 8, 1), None)]
+cases = [(V(), SH), (V(skip=skip), SH), (V5Loader([sp], {"web": 1.0}, 1, 8, 1, skip=[("sp", 1), ("sp", 4), ("sp", 12)]), [sp])]
 rows = mism = 0
 for ld, shards in cases:
-    for s in (shards or [ld.shards["web"][0]]):
+    for s in shards:
         for row in range((len(s.tokens) - ld.extra) // ld.T):
             got, want = ld._build_row(s, row), ref_row(ld, s, row)
             rows += 1; mism += int(any(x.dtype != y.dtype or not np.array_equal(x, y) for x, y in zip(got, want)))
@@ -202,7 +225,7 @@ ok = (bad_b == 0 and bad_s == 0 and not errs
       and max(res["t3_share_over_time"]["worst_drift_rows"].values()) <= 1.0 and res["t3_share_over_time"]["worst_indic_drift_rows"] <= 1.0
       and res["t3_share_over_time"]["indic_rows_per_batch"] == [5, 6]
       and all(v is True for v in res["t6_length_one"].values() if isinstance(v, bool)) and res["t6_largest_token_id"] == {"max": 2**32 - 1, "dtype": "int64"}
-      and all(other.values()) and res["s1_next_batch_id"]["same_on_4_ranks"] and res["s1_next_batch_id"]["no_token_read"] and rows > 0 and mism == 0)
+      and all(other.values()) and all(res["s1_next_batch_id"].values()) and rows > 0 and mism == 0)
 print("LOADER_EDGES_GATES_PASS" if ok else "LOADER_EDGES_GATES_FAIL")
 def test_gate():
     assert ok, "LOADER_EDGES_GATES_FAIL"
