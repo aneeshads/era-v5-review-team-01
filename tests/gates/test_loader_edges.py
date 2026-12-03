@@ -6,7 +6,7 @@
  T2  memory-stream continuity: rows with prev_slot >= 0 exist, and each overlaps its previous slot by all `extra` tokens;
  T3  share over time: |rows issued - n*B*w/W| <= 1 row per group and for the Indic bucket over 20000 batches; 5 or 6 Indic rows per batch (8% of 64);
  T6  empty input, length one, the largest token id through shards_from_manifest, a second process (other PYTHONHASHSEED);
- S1  next_batch_id = (n, hash of the GLOBAL batch) on every rank;
+ S1  next_batch_id names the GLOBAL batch without payload reads when pack-time hashes are present;
  S2  the row builder equals the per-position reference (one searchsorted per token), with and without skipped documents."""
 import os, sys, json, math, hashlib, subprocess, tempfile, numpy as np
 sys.path.insert(0, os.path.expandvars("$V5_ROOT"))
@@ -151,8 +151,30 @@ for hs in ("1", "2"):
 res["t6_second_process_same_hashes"] = other
 
 
-# The ID covers the global batch's bytes, including the memory reset after a skip.
-nb = {"position": 17, "sha256": hashlib.sha256(V().get_batch(17).numpy()).hexdigest()}
+# The ID matches the delivered hash and can use pack-time fingerprints without token I/O.
+class Unreadable:
+    def __init__(self, array):
+        self.shape = array.shape
+        self.dtype = array.dtype
+
+    def __len__(self):
+        return self.shape[0]
+
+    def __getitem__(self, key):
+        raise AssertionError("packed payload was read")
+
+packed_shards = [
+    Shard(
+        s.id, s.group, Unreadable(s.tokens), s.doc_starts,
+        payload_sha256=hashlib.sha256(s.tokens).hexdigest(),
+        index_sha256=hashlib.sha256(s.doc_starts).hexdigest(),
+    )
+    for s in SH
+]
+nb = {"position": 17, "sha256": V().get_batch(17).hash}
+packed = V(shards=packed_shards)
+packed.n = 17
+no_token_read = packed.next_batch_id() == nb and packed.state_dict()["manifest"] == V().manifest
 ids = []
 for r in range(4):
     x = V(rank=r, world=4); x.n = 17; ids.append(x.next_batch_id())
@@ -160,35 +182,40 @@ for r in range(4):
 def tiny(tokens, starts):
     return V5Loader([Shard("web", "web", tokens, starts)], {"web": 1.0}, 1, 4)
 
-def rejects(make):
+def rejects(make, message):
     try:
         make()
-    except ValueError:
-        return True
+    except ValueError as error:
+        return message in str(error)
     return False
 
 tokens = np.arange(65, dtype=np.uint32)
 starts = np.array([0, 12], dtype=np.int64)
 source = tiny(tokens, starts)
 saved = source.state_dict()
+original_id = source.next_batch_id()
 changed_tokens = tiny(tokens + 1, starts)
 changed_starts = tiny(tokens, np.array([0, 13], dtype=np.int64))
 source.next()
 source.add_skip(1)
+without_skip = source.get_batch(2)
 resumed = tiny(tokens, starts)
 resumed.load_state_dict(json.loads(json.dumps(source.state_dict())))
 upcoming = source.next_batch_id()
 after_skip = source.next()
 res["s1_next_batch_id"] = {
     "same_on_4_ranks": all(i == nb for i in ids),
-    "skip_resets_memory": bool((after_skip.prev_slot == -1).all()),
-    "skip_id_matches_bytes": upcoming["sha256"] == hashlib.sha256(after_skip.numpy()).hexdigest(),
+    "no_token_read": no_token_read,
+    "skip_resets_memory": bool((without_skip.prev_slot >= 0).any() and (after_skip.prev_slot == -1).all()),
+    "skip_id_matches_batch": upcoming["sha256"] == after_skip.hash and after_skip.hash != without_skip.hash,
     "restored_skip_id": resumed.next_batch_id() == upcoming,
-    "changed_tokens_rejected": rejects(lambda: changed_tokens.load_state_dict(saved)),
-    "changed_starts_rejected": rejects(lambda: changed_starts.load_state_dict(saved)),
-    "missing_start_rejected": rejects(lambda: tiny(tokens, starts[:0])),
+    "changed_tokens_change_id": changed_tokens.next_batch_id() != original_id,
+    "changed_starts_change_id": changed_starts.next_batch_id() != original_id,
+    "changed_tokens_rejected": rejects(lambda: changed_tokens.load_state_dict(saved), "refusing to resume on different data"),
+    "changed_starts_rejected": rejects(lambda: changed_starts.load_state_dict(saved), "refusing to resume on different data"),
+    "missing_start_rejected": rejects(lambda: tiny(tokens, starts[:0]), "needs a document start at 0"),
     "duplicate_id_rejected": rejects(lambda: V5Loader([Shard("dup", "web", tokens, starts),
-        Shard("dup", "indic:hi", tokens, starts)], {"web": .92, "indic:hi": .08}, 2, 4)),
+        Shard("dup", "indic:hi", tokens, starts)], {"web": .92, "indic:hi": .08}, 2, 4), "IDs must be unique"),
 }
 
 

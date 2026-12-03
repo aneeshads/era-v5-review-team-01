@@ -6,7 +6,8 @@ FORMAT here: a Shard is {id, group, tokens (np.uint32 array or memmap, the packe
 Real corpus-v1 manifests (JSON + .idx.npy, hashes) are read by `shards_from_manifest` (the field names of the spec); the tests use in-memory shards.
 
 DESIGN (all integer arithmetic, no RNG state):
- 1. SHARE. weights {group: share} are fixed-point integers over W = 10_000. Per batch of B rows, group g gets base_g = floor(B w_g / W) rows plus an "extra" row from a repeating schedule
+ 1. SHARE. weights {group: share} are fixed-point integers over W = 10_000
+_FINGERPRINT_WORKERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="v5-shard-hash"). Per batch of B rows, group g gets base_g = floor(B w_g / W) rows plus an "extra" row from a repeating schedule
     (period <= W) built by largest-deficit rounding, so every group is within 1 row of B w_g / W in EVERY batch (not on average) and the totals are exact.
  2. STREAMS. Group g reads its rows through S_g = ceil(B w_g / W) independent streams; stream s owns the region starting at s * (rows_g // S_g) of every epoch's row sequence and
     advances one row each time it is used (the rows_g mod S_g tail rows of an epoch are not served). The base_g streams run every batch, the extra stream only when the group
@@ -19,7 +20,7 @@ DESIGN (all integer arithmetic, no RNG state):
     masked out (attention_mask False, token 0), never shown.
  5. RESUME. state_dict() saves the global batch position, a fingerprint of the shard contents and loader settings, and the share state. Shard inputs must stay immutable
     while a loader is in use. A legacy checkpoint can be matched using its shard metadata. Each supported world size divides the same global batch into contiguous rank slices.
-    The first batch delivered after a skip resets stream memory.
+    The first batch delivered after a skip resets stream memory. Batch IDs hash the data fingerprint and global row descriptors, including the reset slots.
  6. REPEAT CAP. check_repeats(total_batches) computes, per group, the epochs reached by the group's FASTEST stream (stream_epochs; the mean, rows issued / rows, is epochs());
     raises before step 0 when any group would show a row more than `max_epochs` times.
 """
@@ -33,12 +34,14 @@ import time
 import queue
 import threading
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 W = 10_000
+_FINGERPRINT_WORKERS = ThreadPoolExecutor(max_workers=2, thread_name_prefix="v5-shard-hash")
 
 
 @dataclass
@@ -48,8 +51,16 @@ class Shard:
     tokens: np.ndarray
     doc_starts: np.ndarray
     split: str = "train"
+    payload_sha256: Optional[str] = None
+    index_sha256: Optional[str] = None
 
     def __post_init__(self):
+        for checksum in (self.payload_sha256, self.index_sha256):
+            if checksum is not None and (
+                not isinstance(checksum, str) or len(checksum) != 64
+                or any(c not in "0123456789abcdefABCDEF" for c in checksum)
+            ):
+                raise ValueError(f"shard {self.id}: expected a hexadecimal SHA-256 digest")
         d = np.asarray(self.doc_starts)
         if len(self.tokens) and not len(d):
             raise ValueError(f"shard {self.id}: a nonempty payload needs a document start at 0")
@@ -64,11 +75,21 @@ def is_doc_start(doc_starts: np.ndarray, x: int) -> bool:
 
 
 def shards_from_manifest(path: str) -> List[Shard]:
-    """Spec manifest: a JSON list of {shard_id, group, split, payload (npy path of uint32 tokens), index (npy path of doc starts)}."""
-    out = []
-    for m in json.load(open(path)):
-        out.append(Shard(m["shard_id"], m["group"], np.load(m["payload"], mmap_mode="r"), np.load(m["index"]), m.get("split", "train")))
-    return out
+    """Load .npy shards with optional pack-time payload_sha256 and index_sha256.
+
+    The optional digests cover the C-order array bytes without the .npy headers.
+    Supply them from a trusted manifest for immutable packs.
+    """
+    with open(path) as file:
+        entries = json.load(file)
+    return [
+        Shard(
+            m["shard_id"], m["group"], np.load(m["payload"], mmap_mode="r"),
+            np.load(m["index"]), m.get("split", "train"),
+            m.get("payload_sha256"), m.get("index_sha256"),
+        )
+        for m in entries
+    ]
 
 
 class _Row:
@@ -157,6 +178,11 @@ class V5Loader:
         settings = [sorted(self.w.items()), self.skip, self.B, self.T, self.extra]
         self._metadata_manifest = hashlib.sha256(json.dumps(shard_metadata + settings).encode()).hexdigest()
         self._content_manifest: Optional[str] = None
+        self._manifest_future = None
+        if all(shard.payload_sha256 and shard.index_sha256 for shard in selected_shards):
+            self._content_manifest = self._fingerprint()
+        else:
+            self._manifest_future = _FINGERPRINT_WORKERS.submit(self._fingerprint)
         self._perm_cache: Dict[Tuple[str, int], Tuple[np.ndarray, np.ndarray]] = {}
         self.n = 0
         self._batch_skips: list = []
@@ -335,17 +361,19 @@ class V5Loader:
     def get_batch(self, n: int, rank: int = 0, world: int = 1) -> Batch:
         if n < 0 or world < 1 or not 0 <= rank < world:                         # Team 1 review C8: n=-1 gave KeyError, rank outside [0, world) a wrong slice or IndexError
             raise ValueError(f"need n >= 0 and 0 <= rank < world; got n={n}, rank={rank}, world={world}")
+        manifest = self.manifest  # Resolve a background scan before taking the prefetch lock.
         with self._lock:                                   # the share window and the permutation cache are shared with the prefetch thread
-            return self._get_batch(n, rank, world)
+            return self._get_batch(n, rank, world, manifest)
 
-    def batch_hash(self, n: int) -> str:
-        """Hash of GLOBAL batch n (the same on every rank and at every world size), without reading any token."""
+    def batch_hash(self, n: int, *, reset_memory: bool = False) -> str:
+        """Hash the global descriptors and memory slots using the shard fingerprint."""
         if n < 0:
             raise ValueError(f"need n >= 0; got {n}")
+        manifest = self.manifest
         with self._lock:
-            return self._describe(n)[2]
+            return self._describe(n, manifest, reset_memory=reset_memory)[2]
 
-    def _describe(self, n: int):
+    def _describe(self, n: int, manifest: str, *, reset_memory: bool = False):
         """Descriptors (group, stream, shard id, row) and prev_slot of every GLOBAL slot of batch n, and the batch hash. No token I/O."""
         cnt = self.counts(n)
         pcnt = self._win[n - 1][0] if n > 0 else None
@@ -367,16 +395,16 @@ class V5Loader:
             t = self._stream_row(g, s, u)
             _, shard, row = self.locate(g, t)
             cont = False
-            if (g, s) in prev_slot_of and u > 0 and row > 0 and not is_doc_start(shard.doc_starts, row * self.T):
+            if not reset_memory and (g, s) in prev_slot_of and u > 0 and row > 0 and not is_doc_start(shard.doc_starts, row * self.T):
                 _, shp, rowp = self.locate(g, self._stream_row(g, s, u - 1))
                 cont = (shp is shard) and rowp == row - 1                          # truly the next chunk of the same text (not a region or epoch jump)
             desc.append((g, s, shard.id, int(row))); ps.append(prev_slot_of[(g, s)] if cont else -1)
         prev_slot = np.array(ps, dtype=np.int32)
-        h = hashlib.sha256(json.dumps([self._metadata_manifest, int(n), desc, ps]).encode()).hexdigest()
+        h = hashlib.sha256(json.dumps([manifest, int(n), desc, ps]).encode()).hexdigest()
         return desc, prev_slot, h
 
-    def _get_batch(self, n: int, rank: int = 0, world: int = 1) -> Batch:
-        desc, prev_slot, h = self._describe(n)
+    def _get_batch(self, n: int, rank: int, world: int, manifest: str) -> Batch:
+        desc, prev_slot, h = self._describe(n, manifest)
         if world > 1:
             if self.B % world:
                 raise ValueError("batch_rows must be divisible by world size")
@@ -412,17 +440,17 @@ class V5Loader:
             batch = self._pf_take(position)
         else:
             batch = self.get_batch(position, self.rank, self.world)
-        self._reset_skipped_memory(batch, position)
+        if self._after_skip(position):
+            batch.prev_slot.fill(-1)
+            batch.hash = self.batch_hash(position, reset_memory=True)
         self.n += 1
         return batch
 
-    def _reset_skipped_memory(self, batch: Batch, position: int) -> None:
-        """Discard previous-slot links when the preceding batch was skipped."""
+    def _after_skip(self, position: int) -> bool:
         for start, count in reversed(self._batch_skips):
             if count:
-                if start + count == position:
-                    batch.prev_slot.fill(-1)
-                break
+                return start + count == position
+        return False
 
     # ---- prefetch (CRITIQUE2 K1): get_batch(n) is a pure function of n, so a worker can compute batches n, n+1, ... ahead without changing any of them.
     def start_prefetch(self, depth: int = 2) -> None:
@@ -482,9 +510,10 @@ class V5Loader:
 
     def next_batch_id(self) -> dict:
         position = int(self.n)
-        batch = self.get_batch(position)
-        self._reset_skipped_memory(batch, position)
-        return {"position": position, "sha256": hashlib.sha256(batch.numpy()).hexdigest()}
+        return {
+            "position": position,
+            "sha256": self.batch_hash(position, reset_memory=self._after_skip(position)),
+        }
 
     def add_skip(self, k: int) -> None:
         self._batch_skips.append([int(self.n), int(k)])
@@ -492,19 +521,28 @@ class V5Loader:
 
     @property
     def manifest(self) -> str:
-        """Fingerprint the immutable shard arrays once, on the checkpoint path."""
+        """Resolve a fingerprint once per loader."""
         if self._content_manifest is None:
-            digest = hashlib.sha256(bytes.fromhex(self._metadata_manifest))
-            for group in self.groups:
-                for shard in self.shards[group]:
-                    for values in (shard.tokens, shard.doc_starts):
-                        array = np.asarray(values)
-                        # Include the representation and hash bounded slices of memory-mapped shards.
-                        digest.update(json.dumps([array.dtype.str, array.shape]).encode())
-                        for start in range(0, len(array), 1 << 20):
-                            digest.update(array[start:start + (1 << 20)].tobytes())
-            self._content_manifest = digest.hexdigest()
+            self._content_manifest = self._manifest_future.result()
         return self._content_manifest
+
+    def _fingerprint(self, version: int = 3) -> str:
+        digest = hashlib.sha256(bytes.fromhex(self._metadata_manifest))
+        for shard in self._by_id.values():
+            for values, checksum in (
+                (shard.tokens, shard.payload_sha256), (shard.doc_starts, shard.index_sha256),
+            ):
+                digest.update(json.dumps([values.dtype.str, values.shape]).encode())
+                if version == 3 and checksum is not None:
+                    digest.update(bytes.fromhex(checksum))
+                    continue
+                target = digest if version == 2 else hashlib.sha256()
+                for start in range(0, len(values), 1 << 20):
+                    chunk = values[start:start + (1 << 20)]
+                    target.update(memoryview(chunk).cast("B") if chunk.flags.c_contiguous else chunk.tobytes())
+                if version == 3:
+                    digest.update(target.digest())
+        return digest.hexdigest()
 
     def state_dict(self) -> dict:
         manifest = self.manifest
@@ -512,7 +550,7 @@ class V5Loader:
             return {
                 "batch": self.n,
                 "manifest": manifest,
-                "manifest_version": 2,
+                "manifest_version": 3,
                 "seed": self.seed,
                 "skip": [list(x) for x in self._batch_skips],
                 "skip_docs": [list(x) for x in self.skip],
@@ -521,9 +559,14 @@ class V5Loader:
 
     def load_state_dict(self, st: dict) -> None:
         version = st.get("manifest_version", 1)
-        if version not in (1, 2):
+        if version == 1:
+            expected_manifest = self._metadata_manifest
+        elif version == 2:
+            expected_manifest = self._fingerprint(version=2)
+        elif version == 3:
+            expected_manifest = self.manifest
+        else:
             raise ValueError(f"unsupported loader manifest version {version}")
-        expected_manifest = self._metadata_manifest if version == 1 else self.manifest
         if st["seed"] != self.seed or st["manifest"] != expected_manifest:
             raise ValueError("loader manifest or seed differs from the checkpoint: refusing to resume on different data")
         with self._lock:

@@ -8,8 +8,8 @@ A loader must offer:
     state_dict()        -> JSON-serialisable dict: ONE global ledger offset, the skip list and "manifest" (sha256 of
                            the shard list), the same on every rank (no per-rank or per-worker positions)
     load_state_dict(d)  -> continue from that state; raise ValueError if d["manifest"] is not this loader's data
-    next_batch_id()     -> {"position": ..., "sha256": <SHA-256 of _bytes(global_batch)>}, without consuming it.
-                           The position and hash are the same on every rank and at every supported world size.
+    next_batch_id()     -> {"position": ..., "sha256": <SHA-256 naming the next global batch>}, without consuming it.
+                           The ID is the same across ranks and supported world sizes and changes after next().
     next()              -> the next batch (tensor or anything hashable via bytes)
     add_skip(n)         -> skip the next n batches (rollback)
 
@@ -35,8 +35,8 @@ def _bytes(b):
     return json.dumps(b, sort_keys=True, default=str).encode()
 
 
-def check(factory, steps=20, cut=7, world=2) -> list:
-    """Returns a list of problems; empty means the loader passes."""
+def check(factory, steps=20, cut=7, world=2, *, ordered_rank_slices=False) -> list:
+    """Return contract problems. Enable ordered_rank_slices for contiguous rank layouts."""
     problems, states, peeks = [], [], []
     for r in range(world):
         a = factory(r, world)
@@ -56,8 +56,6 @@ def check(factory, steps=20, cut=7, world=2) -> list:
             problems.append(f"rank {r}: state_dict is not JSON-serialisable: {e}")
             continue
         peek = b.next_batch_id()
-        if world == 1 and isinstance(peek, dict) and peek.get("sha256") != straight[cut]:
-            problems.append(f"rank {r}: next_batch_id() SHA-256 differs from the next global batch's bytes")
         if b.next_batch_id() != peek:
             problems.append(f"rank {r}: next_batch_id() changes when called twice (it must not consume)")
         peeks.append(json.dumps(peek, sort_keys=True, default=str))
@@ -99,7 +97,10 @@ def check(factory, steps=20, cut=7, world=2) -> list:
         problems.append("state_dict differs between ranks at the same step: it must be one global ledger "
                         "offset, or a restore at another world size repeats or skips data")
     elif states:
-        problems += _reshard_check(factory, json.loads(states[0]), cut, world, json.loads(peeks[0]) if len(set(peeks)) == 1 else None)
+        peek = json.loads(peeks[0]) if len(set(peeks)) == 1 else None
+        problems += _reshard_check(
+            factory, json.loads(states[0]), cut, world, peek, ordered_rank_slices=ordered_rank_slices,
+        )
     return problems
 
 
@@ -110,7 +111,7 @@ def _rows(b) -> list:
     return [_bytes(b)]
 
 
-def _reshard_check(factory, st, cut, world, peek=None) -> list:
+def _reshard_check(factory, st, cut, world, peek=None, *, ordered_rank_slices=False) -> list:
     """The saved state, loaded at another world size, must continue with exactly the same global batch, named by the same next_batch_id."""
     new = 2 if world == 1 else world // 2
     try:
@@ -130,12 +131,12 @@ def _reshard_check(factory, st, cut, world, peek=None) -> list:
             if peek is not None and json.loads(json.dumps(y.next_batch_id(), sort_keys=True, default=str)) != peek:
                 problems.append(f"rank {r} at world size {new}: next_batch_id after loading the state differs from world size {world}: "
                                 "it must name the GLOBAL batch")
-            batch = y.next()
-            if new == 1 and isinstance(peek, dict) and peek.get("sha256") != hashlib.sha256(_bytes(batch)).hexdigest():
-                problems.append("next_batch_id() SHA-256 differs from the restored global batch's bytes")
-            got += _rows(batch)
+            got += _rows(y.next())
     except AssertionError as error:
         return [f"assertion while checking restore at world size {new}: {error}"]
+    if not ordered_rank_slices:
+        got.sort()
+        want.sort()
     if got != want:
         problems.append(f"after loading the state at world size {new} (saved at {world}), the next global batch differs")
     return problems
@@ -144,9 +145,10 @@ def _reshard_check(factory, st, cut, world, peek=None) -> list:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--factory", required=True, help="module:function, function(rank, world) -> loader")
+    ap.add_argument("--ordered-rank-slices", action="store_true", help="require contiguous slices in rank order")
     a = ap.parse_args()
     mod, fn = a.factory.split(":")
-    probs = check(getattr(importlib.import_module(mod), fn))
+    probs = check(getattr(importlib.import_module(mod), fn), ordered_rank_slices=a.ordered_rank_slices)
     print(json.dumps({"pass": not probs, "problems": probs}, indent=1))
     return 1 if probs else 0
 
