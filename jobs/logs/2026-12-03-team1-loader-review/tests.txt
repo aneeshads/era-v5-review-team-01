@@ -1,0 +1,10 @@
+$ PYTHONPATH=. python -m pytest -q tests/gates/
+.....                                                                    [100%]
+5 passed in 25.15s
+
+$ for f in test_loader test_loader_l4 test_p05_prefetch test_loader_edges test_loader_contract; do PYTHONPATH=. python tests/gates/$f.py | tail -n 1; done
+LOADER_GATES_PASS
+LOADER_L4_GATES_PASS
+P05_GATES_PASS
+LOADER_EDGES_GATES_PASS
+LOADER_CONTRACT_GATES_PASS
